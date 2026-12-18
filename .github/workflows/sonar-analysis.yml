@@ -1,0 +1,188 @@
+name: Trusted Sonar analysis
+
+on:
+  push:
+    branches: [m1-baseline]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: target-sonar-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sonar:
+    if: github.repository == 'chukkaboi0608/transitions' && github.ref == 'refs/heads/m1-baseline'
+    environment: sonar-analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify trusted checkout
+        run: |
+          test "$GITHUB_REPOSITORY" = "chukkaboi0608/transitions"
+          test "$GITHUB_REF" = "refs/heads/m1-baseline"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      # Do not install target packages or execute target code in this credentialed job.
+      - uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079
+        with:
+          scannerVersion: '8.5.0.16571'
+          args: >-
+            -Dsonar.projectKey=chukkaboi0608_transitions
+            -Dsonar.organization=chukkaboi0608
+            -Dsonar.host.url=https://sonarqube.us
+            -Dsonar.branch.name=m1-baseline
+            -Dsonar.sources=transitions
+            -Dsonar.tests=tests
+            -Dsonar.scm.revision=${{ github.sha }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Verify exact Sonar task, analysis and gate
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import stat
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          PROJECT = "chukkaboi0608_transitions"
+          HOST = "https://sonarqube.us/api/"
+          REPORT = ".scannerwork/report-task.txt"
+          LIMIT = 256 * 1024
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def fail(reason, endpoint=None, status=None):
+              result = {"status": "BLOCKED", "reason": reason}
+              if endpoint:
+                  result["endpoint"] = endpoint
+              if status is not None:
+                  result["httpStatus"] = status
+              print(json.dumps(result, separators=(",", ":")), file=sys.stderr)
+              raise SystemExit(1)
+
+          if (os.environ.get("GITHUB_REPOSITORY") != "chukkaboi0608/transitions"
+                  or os.environ.get("GITHUB_REF") != "refs/heads/m1-baseline"
+                  or os.environ.get("GITHUB_EVENT_NAME") not in ("push", "workflow_dispatch")):
+              fail("invalid_context")
+          sha = os.environ.get("GITHUB_SHA", "")
+          token = os.environ.get("SONAR_TOKEN", "")
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              fail("invalid_sha")
+          if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+              fail("invalid_token")
+
+          try:
+              fd = os.open(REPORT, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
+              try:
+                  info = os.fstat(fd)
+                  if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
+                      fail("invalid_report")
+                  with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as report:
+                      lines = report.read(16385).splitlines()
+              finally:
+                  os.close(fd)
+          except SystemExit:
+              raise
+          except Exception:
+              fail("invalid_report")
+          fields = {}
+          for line in lines:
+              key, sep, value = line.partition("=")
+              if key in ("projectKey", "ceTaskId"):
+                  if not sep or key in fields:
+                      fail("invalid_report")
+                  fields[key] = value
+          task_id = fields.get("ceTaskId", "")
+          if fields.get("projectKey") != PROJECT or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_id):
+              fail("invalid_report")
+
+          opener = urllib.request.build_opener(NoRedirect())
+          def get(path, params, authenticated=False):
+              url = HOST + path + "?" + urllib.parse.urlencode(params)
+              headers = {"Accept": "application/json"}
+              if authenticated:
+                  headers["Authorization"] = "Bearer " + token
+              request = urllib.request.Request(url, headers=headers, method="GET")
+              try:
+                  with opener.open(request, timeout=10) as response:
+                      if response.status != 200:
+                          fail("http_status", path, response.status)
+                      data = response.read(LIMIT + 1)
+              except urllib.error.HTTPError as error:
+                  fail("redirect_rejected" if 300 <= error.code < 400 else "http_status", path, error.code)
+              except SystemExit:
+                  raise
+              except Exception:
+                  fail("transport_failure", path)
+              if len(data) > LIMIT:
+                  fail("response_too_large", path)
+              try:
+                  return json.loads(data)
+              except Exception:
+                  fail("invalid_json", path)
+
+          deadline = time.monotonic() + 600
+          while True:
+              payload = get("ce/task", {"id": task_id}, authenticated=True)
+              task = payload.get("task")
+              if not isinstance(task, dict) or task.get("id") != task_id or task.get("componentKey") != PROJECT or task.get("type") != "REPORT":
+                  fail("task_identity_mismatch", "ce/task")
+              if task.get("status") == "SUCCESS":
+                  analysis_id = task.get("analysisId", "")
+                  if not isinstance(analysis_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", analysis_id):
+                      fail("invalid_analysis", "ce/task")
+                  break
+              if task.get("status") not in ("PENDING", "IN_PROGRESS"):
+                  fail("task_failed", "ce/task")
+              if time.monotonic() >= deadline:
+                  fail("verification_timeout", "ce/task")
+              time.sleep(10)
+
+          def check_latest():
+              data = get("project_analyses/search", {"project": PROJECT, "branch": "m1-baseline", "ps": "1"})
+              analyses = data.get("analyses")
+              if not isinstance(analyses, list) or not analyses or not isinstance(analyses[0], dict):
+                  fail("invalid_analysis_list", "project_analyses/search")
+              latest = analyses[0]
+              if latest.get("key") != analysis_id or latest.get("revision") != sha:
+                  fail("latest_analysis_mismatch", "project_analyses/search")
+
+          check_latest()
+          gate = get("qualitygates/project_status", {"analysisId": analysis_id}).get("projectStatus")
+          if not isinstance(gate, dict):
+              fail("invalid_gate", "qualitygates/project_status")
+          if gate.get("status") != "OK":
+              conditions = gate.get("conditions", [])
+              failed = sorted({c.get("metricKey") for c in conditions
+                               if isinstance(c, dict) and c.get("status") == "ERROR"
+                               and isinstance(c.get("metricKey"), str)
+                               and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", c["metricKey"])})[:32]
+              result = {"status": "BLOCKED", "reason": "quality_gate_not_green",
+                        "gateStatus": gate.get("status") if gate.get("status") in ("ERROR", "NONE") else "unknown"}
+              if failed:
+                  result["failedConditions"] = failed
+              print(json.dumps(result, separators=(",", ":")), file=sys.stderr)
+              raise SystemExit(1)
+          check_latest()
+          print(json.dumps({"project": PROJECT, "sha": sha, "ceTaskId": task_id,
+                            "analysisId": analysis_id, "status": "OK"}, separators=(",", ":")))
+          PY
