@@ -1,0 +1,176 @@
+name: ARIMA benchmark Sonar analysis
+
+# Manual dispatch only. On main: analyses the main branch at the dispatched commit. On arima/sd001-candidate with a pull
+# request number: analyses that open draft pull request at exactly the dispatched commit, after checking its identity.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Draft pull request number (candidate branch only)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: arima-benchmark-sonar
+  cancel-in-progress: false
+
+jobs:
+  sonar:
+    if: github.repository == 'chukkaboi0608/arima-sd001-benchmark' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/arima/sd001-candidate')
+    environment: sonar-analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Resolve and verify the analysis target
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_INPUT: ${{ inputs.pr }}
+        run: |
+          set -eu
+          case "$GITHUB_REF" in
+            refs/heads/main)
+              test -z "$PR_INPUT"
+              echo "mode=main" >> "$GITHUB_OUTPUT";;
+            refs/heads/arima/sd001-candidate)
+              printf '%s' "$PR_INPUT" | grep -Eq '^[1-9][0-9]{0,5}$'
+              pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_INPUT" --jq '[.state, (.draft|tostring), (.merged|tostring), .head.ref, .head.sha, .head.repo.full_name, .base.ref] | join(" ")')
+              test "$pr" = "open true false arima/sd001-candidate $GITHUB_SHA $GITHUB_REPOSITORY main"
+              echo "mode=pr" >> "$GITHUB_OUTPUT"
+              echo "pr=$PR_INPUT" >> "$GITHUB_OUTPUT";;
+            *) exit 1;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify trusted checkout
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      # Do not install target packages or execute target code in this credentialed job.
+      - name: Scan main
+        if: steps.target.outputs.mode == 'main'
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079
+        with:
+          scannerVersion: '8.5.0.16571'
+          args: >-
+            -Dsonar.projectKey=chukkaboi0608_arima-sd001-benchmark
+            -Dsonar.organization=chukkaboi0608
+            -Dsonar.host.url=https://sonarqube.us
+            -Dsonar.sources=transitions
+            -Dsonar.tests=tests
+            -Dsonar.scm.revision=${{ github.sha }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Scan the draft pull request
+        if: steps.target.outputs.mode == 'pr'
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079
+        with:
+          scannerVersion: '8.5.0.16571'
+          args: >-
+            -Dsonar.projectKey=chukkaboi0608_arima-sd001-benchmark
+            -Dsonar.organization=chukkaboi0608
+            -Dsonar.host.url=https://sonarqube.us
+            -Dsonar.sources=transitions
+            -Dsonar.tests=tests
+            -Dsonar.pullrequest.key=${{ steps.target.outputs.pr }}
+            -Dsonar.pullrequest.branch=arima/sd001-candidate
+            -Dsonar.pullrequest.base=main
+            -Dsonar.scm.revision=${{ github.sha }}
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Verify exact Sonar task, analysis and gate
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          MODE: ${{ steps.target.outputs.mode }}
+          PR: ${{ steps.target.outputs.pr }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+
+          PROJECT = "chukkaboi0608_arima-sd001-benchmark"
+          HOST = "https://sonarqube.us/api/"
+          LIMIT = 256 * 1024
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def fail(reason, endpoint=None):
+              print(json.dumps({"status": "BLOCKED", "reason": reason, "endpoint": endpoint}, separators=(",", ":")), file=sys.stderr)
+              raise SystemExit(1)
+
+          sha, mode, pr = os.environ.get("GITHUB_SHA", ""), os.environ.get("MODE"), os.environ.get("PR", "")
+          token = os.environ.get("SONAR_TOKEN", "")
+          if not re.fullmatch(r"[0-9a-f]{40}", sha) or mode not in ("main", "pr"):
+              fail("invalid_context")
+          if mode == "pr" and not re.fullmatch(r"[1-9][0-9]{0,5}", pr):
+              fail("invalid_pr")
+          if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token):
+              fail("invalid_token")
+          fields = {}
+          with open(".scannerwork/report-task.txt", encoding="utf-8") as report:
+              for line in report.read(16385).splitlines():
+                  key, sep, value = line.partition("=")
+                  if key in ("projectKey", "ceTaskId"):
+                      if not sep or key in fields:
+                          fail("invalid_report")
+                      fields[key] = value
+          task_id = fields.get("ceTaskId", "")
+          if fields.get("projectKey") != PROJECT or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_id):
+              fail("invalid_report")
+
+          opener = urllib.request.build_opener(NoRedirect())
+          def get(path, params, authenticated=False):
+              headers = {"Accept": "application/json"}
+              if authenticated:
+                  headers["Authorization"] = "Bearer " + token
+              request = urllib.request.Request(HOST + path + "?" + urllib.parse.urlencode(params), headers=headers)
+              try:
+                  with opener.open(request, timeout=10) as response:
+                      data = response.read(LIMIT + 1)
+              except Exception:
+                  fail("http_failure", path)
+              if len(data) > LIMIT:
+                  fail("response_too_large", path)
+              return json.loads(data)
+
+          deadline = time.monotonic() + 600
+          while True:
+              task = get("ce/task", {"id": task_id}, authenticated=True).get("task")
+              if not isinstance(task, dict) or task.get("id") != task_id or task.get("componentKey") != PROJECT or task.get("type") != "REPORT":
+                  fail("task_identity_mismatch", "ce/task")
+              if mode == "pr" and str(task.get("pullRequest")) != pr:
+                  fail("task_pull_request_mismatch", "ce/task")
+              if mode == "main" and task.get("pullRequest") is not None:
+                  fail("task_target_mismatch", "ce/task")
+              if task.get("status") == "SUCCESS":
+                  analysis_id = task.get("analysisId", "")
+                  if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(analysis_id)):
+                      fail("invalid_analysis", "ce/task")
+                  break
+              if task.get("status") not in ("PENDING", "IN_PROGRESS") or time.monotonic() >= deadline:
+                  fail("task_failed", "ce/task")
+              time.sleep(10)
+
+          scope = {"pullRequest": pr} if mode == "pr" else {}
+          analyses = get("project_analyses/search", {"project": PROJECT, "ps": "1", **scope}).get("analyses") or [{}]
+          if analyses[0].get("key") != analysis_id or analyses[0].get("revision") != sha:
+              fail("analysis_revision_mismatch", "project_analyses/search")
+          gate = get("qualitygates/project_status", {"analysisId": analysis_id}).get("projectStatus") or {}
+          result = {"project": PROJECT, "mode": mode, "pullRequest": pr or None, "sha": sha, "ceTaskId": task_id,
+                    "analysisId": analysis_id, "gate": gate.get("status"),
+                    "conditions": [[c.get("metricKey"), c.get("status"), c.get("actualValue")] for c in gate.get("conditions", []) if isinstance(c, dict)]}
+          print(json.dumps(result, separators=(",", ":")))
+          if gate.get("status") != "OK":
+              raise SystemExit(1)
+          PY
