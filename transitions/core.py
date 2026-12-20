@@ -442,8 +442,7 @@ class Event(object):
             event_data.transition = trans
             if trans.execute(event_data):
                 event_data.result = True
-                if trans.dest is not None:
-                    break
+                break
 
     def _is_valid_source(self, state):
         if state.name not in self.transitions:
