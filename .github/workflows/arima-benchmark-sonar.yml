@@ -162,15 +162,55 @@ jobs:
                   fail("task_failed", "ce/task")
               time.sleep(10)
 
-          scope = {"pullRequest": pr} if mode == "pr" else {}
-          analyses = get("project_analyses/search", {"project": PROJECT, "ps": "1", **scope}).get("analyses") or [{}]
-          if analyses[0].get("key") != analysis_id or analyses[0].get("revision") != sha:
-              fail("analysis_revision_mismatch", "project_analyses/search")
-          gate = get("qualitygates/project_status", {"analysisId": analysis_id}).get("projectStatus") or {}
-          result = {"project": PROJECT, "mode": mode, "pullRequest": pr or None, "sha": sha, "ceTaskId": task_id,
-                    "analysisId": analysis_id, "gate": gate.get("status"),
-                    "conditions": [[c.get("metricKey"), c.get("status"), c.get("actualValue")] for c in gate.get("conditions", []) if isinstance(c, dict)]}
-          print(json.dumps(result, separators=(",", ":")))
-          if gate.get("status") != "OK":
-              raise SystemExit(1)
+          def conds(status):
+              items = status.get("conditions", [])
+              if not isinstance(items, list):
+                  fail("invalid_conditions")
+              out = []
+              for c in items:
+                  if not isinstance(c, dict) or not isinstance(c.get("metricKey"), str) or not isinstance(c.get("status"), str):
+                      fail("invalid_conditions")
+                  out.append([c["metricKey"], c["status"], c.get("actualValue")])
+              return sorted(out, key=lambda c: c[0])
+
+          gate = get("qualitygates/project_status", {"analysisId": analysis_id}).get("projectStatus")
+          if not isinstance(gate, dict) or not isinstance(gate.get("status"), str):
+              fail("invalid_gate", "qualitygates/project_status")
+
+          if mode == "main":
+              # Main branch: the documented branch parameter binds the latest main analysis to this run's revision.
+              analyses = get("project_analyses/search", {"project": PROJECT, "branch": "main", "ps": "1"}).get("analyses") or [{}]
+              if analyses[0].get("key") != analysis_id or analyses[0].get("revision") != sha:
+                  fail("analysis_revision_mismatch", "project_analyses/search")
+              print(json.dumps({"project": PROJECT, "mode": mode, "sha": sha, "ceTaskId": task_id, "analysisId": analysis_id,
+                                "gate": gate["status"], "conditions": conds(gate)}, separators=(",", ":")))
+              raise SystemExit(0 if gate["status"] == "OK" else 1)
+
+          # Pull request: api/project_analyses/search has no pullRequest parameter, so it is never used here. The analysis
+          # identity comes from the authenticated CE task of this run and is bound to Sonar's public pull request record and
+          # the pull request's public gate; any disagreement (stale, other PR, other revision, other execution) blocks.
+          submitted, executed = task.get("submittedAt"), task.get("executedAt")
+          if not isinstance(submitted, str) or not isinstance(executed, str):
+              fail("invalid_task_times", "ce/task")
+          listed = get("project_pull_requests/list", {"project": PROJECT}).get("pullRequests")
+          entries = [p for p in listed if isinstance(p, dict) and p.get("key") == pr] if isinstance(listed, list) else []
+          if len(entries) != 1:
+              fail("pull_request_record_missing", "project_pull_requests/list")
+          record = entries[0]
+          commit = record.get("commit") if isinstance(record.get("commit"), dict) else {}
+          status = record.get("status") if isinstance(record.get("status"), dict) else {}
+          if (record.get("branch") != "arima/sd001-candidate" or record.get("base") != "main" or commit.get("sha") != sha
+                  or not isinstance(record.get("analysisDate"), str) or status.get("qualityGateStatus") != gate["status"]):
+              fail("pull_request_record_mismatch", "project_pull_requests/list")
+          public_gate = get("qualitygates/project_status", {"projectKey": PROJECT, "pullRequest": pr}).get("projectStatus")
+          if not isinstance(public_gate, dict) or public_gate.get("status") != gate["status"] or conds(public_gate) != conds(gate):
+              fail("pull_request_gate_mismatch", "qualitygates/project_status")
+          result = {"v": 1, "project": PROJECT, "pullRequest": pr, "sha": sha,
+                    "runId": int(os.environ["GITHUB_RUN_ID"]), "runAttempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                    "ceTaskId": task_id, "analysisId": analysis_id, "taskSubmittedAt": submitted, "taskExecutedAt": executed,
+                    "gate": gate["status"], "conditions": conds(gate), "prAnalysisDate": record["analysisDate"],
+                    "prBranch": record["branch"], "prBase": record["base"], "prCommit": commit["sha"]}
+          message = json.dumps(result, separators=(",", ":")).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print("::notice title=arima-sonar-verifier::" + message)
+          raise SystemExit(0 if gate["status"] == "OK" else 1)
           PY
